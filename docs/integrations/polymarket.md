@@ -2892,6 +2892,19 @@ Explicit credentials and a complete environment set are validated when the data 
 Malformed credentials fail construction. A partial environment set is ignored with a warning. A price
 subscription without credentials is rejected with a configuration error.
 
+Since 30 November 2026 PolyBolt requires a provider on every price subscription, and a Chainlink API
+key on the connection for subscriptions Chainlink serves, which includes every TWAP. Set
+`chainlink_api_key` on `PolymarketDataClientConfig`, or export `POLYMARKET_CHAINLINK_API_KEY`. The key
+is the value labeled Username on your Chainlink Data Streams credentials. The adapter sends it beside
+the CLOB credentials when it authenticates. Without it the venue answers `chainlink_key_required`
+and the subscription receives no data.
+
+Pin a vendor with the optional `provider` metadata value: `chainlink`, `pyth`, or `binance`. Without
+it, the crypto spot and TWAP channels pin `chainlink`, the vendor PolyBolt served by default before it
+required a pin. TWAP accepts only `chainlink`. Equity defaults differ per symbol, so an equity
+subscription sends no provider unless you set one, and the venue answers `provider_required`. One
+`(channel, symbol)` pair takes one provider per data client.
+
 Subscribe through generic custom data with a required, non-empty `symbol` metadata value. TWAP
 subscriptions also require `window_seconds` equal to `60`, the only window PolyBolt serves:
 
@@ -2908,7 +2921,7 @@ crypto_type = DataType(
 )
 equity_type = DataType(
     PolymarketEquityPrice.__name__,
-    metadata={"symbol": "aapl"},
+    metadata={"symbol": "aapl", "provider": "pyth"},
 )
 twap_type = DataType(
     PolymarketCryptoTwap.__name__,
@@ -3518,6 +3531,7 @@ Class/struct: `PolymarketDataClientConfig`.
 | `base_url_gamma`, `base_url_data_api` | `None`    | Override the Gamma or Data API endpoint.                                                      |
 | `base_url_reference_prices`           | `None`    | Override the PolyBolt reference-price endpoint.                                               |
 | `api_key`, `api_secret`, `passphrase` | `None`    | CLOB L2 credentials for PolyBolt price channels; fall back to `POLYMARKET_*` variables.       |
+| `chainlink_api_key`                   | `None`    | Chainlink API key for Chainlink-served PolyBolt prices; falls back to `POLYMARKET_CHAINLINK_API_KEY`. |
 | `proxy_url`                           | `None`    | HTTP or HTTPS proxy for every data transport.                                                 |
 | `http_timeout_secs`                   | `60`      | HTTP timeout in seconds.                                                                      |
 | `gamma_http_max_retries`              | `3`       | Gamma client retries per HTTP request. `0` disables these retries.                            |

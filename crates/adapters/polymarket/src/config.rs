@@ -356,6 +356,9 @@ impl PolymarketInstrumentProviderConfig {
     }
 }
 
+/// Environment variable read when `PolymarketDataClientConfig::chainlink_api_key` is unset.
+pub const POLYMARKET_CHAINLINK_API_KEY_ENV: &str = "POLYMARKET_CHAINLINK_API_KEY";
+
 /// Configuration for the Polymarket data client.
 ///
 /// `filters` and `new_market_filter` hold `Arc<dyn InstrumentFilter>` trait objects
@@ -389,6 +392,12 @@ pub struct PolymarketDataClientConfig {
     /// CLOB API passphrase for PolyBolt reference-price channels; falls back to
     /// `POLYMARKET_PASSPHRASE`.
     pub passphrase: Option<SecretString>,
+    /// Chainlink API key for PolyBolt subscriptions served by Chainlink (every TWAP, and
+    /// `price.crypto` by default); falls back to `POLYMARKET_CHAINLINK_API_KEY`.
+    ///
+    /// This is the value labeled Username on Chainlink Data Streams credentials. It is sent
+    /// beside the CLOB API credentials in the PolyBolt auth frame.
+    pub chainlink_api_key: Option<SecretString>,
     pub base_url_data_api: Option<String>,
     /// Optional HTTP or HTTPS proxy URL for all HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
@@ -652,6 +661,25 @@ impl PolymarketDataClientConfig {
         )
         .map(Some)
         .map_err(|e| anyhow::anyhow!("Invalid Polymarket CLOB credentials for PolyBolt: {e}"))
+    }
+
+    /// Resolves the Chainlink API key sent with PolyBolt authentication.
+    ///
+    /// Uses `chainlink_api_key` when set and non-blank, otherwise a non-blank
+    /// `POLYMARKET_CHAINLINK_API_KEY`. Returns `None` when neither applies; Chainlink-served
+    /// PolyBolt subscriptions are then rejected by the venue.
+    #[must_use]
+    pub fn polybolt_chainlink_api_key(&self) -> Option<SecretString> {
+        if let Some(key) = &self.chainlink_api_key {
+            let trimmed = key.expose_secret().trim();
+            return (!trimmed.is_empty()).then(|| SecretString::from(trimmed));
+        }
+
+        std::env::var(POLYMARKET_CHAINLINK_API_KEY_ENV)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(SecretString::from)
     }
 
     #[must_use]
@@ -1256,6 +1284,23 @@ load_ids = ["0xabc-123.POLYMARKET"]
             .expect("credential present");
 
         assert_eq!(credential.api_key_str(), "fixture-key");
+    }
+
+    #[rstest]
+    #[case::explicit(Some(" chainlink-key "), Some("chainlink-key"))]
+    #[case::blank_is_unset(Some("  "), None)]
+    fn polybolt_chainlink_api_key_resolves_explicit_field(
+        #[case] configured: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let config = PolymarketDataClientConfig {
+            chainlink_api_key: configured.map(SecretString::from),
+            ..Default::default()
+        };
+
+        let resolved = config.polybolt_chainlink_api_key();
+
+        assert_eq!(resolved.as_ref().map(SecretString::expose_secret), expected);
     }
 
     #[rstest]

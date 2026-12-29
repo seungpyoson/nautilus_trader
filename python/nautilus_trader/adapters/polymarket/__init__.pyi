@@ -196,6 +196,7 @@ class PolymarketDataClientConfig:
         api_secret: str | None = None,
         passphrase: str | None = None,
         gamma_http_max_retries: int | None = None,
+        chainlink_api_key: str | None = None,
     ) -> PolymarketDataClientConfig: ...
 
 @typing.final

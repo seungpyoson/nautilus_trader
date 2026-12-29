@@ -22,7 +22,7 @@
 
 use std::{
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -188,6 +188,9 @@ struct PolymarketPolyBoltFeedInner {
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
     credential: Option<Credential>,
+    // Chainlink Data Streams key sent in the auth frame; Chainlink-served subscriptions
+    // (every TWAP, and the `price.crypto` default) are rejected without it.
+    chainlink_api_key: OnceLock<SecretString>,
     auth: AuthTracker,
     // Set when the venue definitively rejects the credentials. Cleared only by an explicit
     // `connect`, so a reconnect loop cannot burn the venue's auth-frame budget.
@@ -240,12 +243,18 @@ struct PolyBoltSubscribeRequest<'a> {
     subscriptions: &'a [PolyBoltSubscription],
 }
 
-/// Authentication request: `{"op": "auth", "auth": {apiKey, secret, passphrase}}`.
+/// Authentication request:
+/// `{"op": "auth", "auth": {apiKey, secret, passphrase}, "chainlink_api_key": ...}`.
+///
+/// `chainlink_api_key` sits beside `auth`, not inside it, and is omitted when not configured.
+/// The venue reads it from the first auth frame only; a different key needs a new connection.
 #[derive(Debug, Serialize, Zeroize)]
 struct PolyBoltAuthRequest {
     #[zeroize(skip)]
     op: &'static str,
     auth: PolymarketWsAuth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chainlink_api_key: Option<SecretString>,
 }
 
 /// One `(channel, filter)` wire subscription.
@@ -260,6 +269,38 @@ struct PolyBoltFilter {
     symbol: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     window_seconds: Option<u32>,
+    // The venue requires `provider` on every price subscription and answers
+    // `provider_required` without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<PolyBoltProvider>,
+}
+
+/// Price vendor pinned in a subscription filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum PolyBoltProvider {
+    Chainlink,
+    Pyth,
+    Binance,
+}
+
+impl PolyBoltProvider {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chainlink => "chainlink",
+            Self::Pyth => "pyth",
+            Self::Binance => "binance",
+        }
+    }
+
+    fn parse(provider: &str) -> Option<Self> {
+        match provider {
+            "chainlink" => Some(Self::Chainlink),
+            "pyth" => Some(Self::Pyth),
+            "binance" => Some(Self::Binance),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,6 +503,7 @@ impl PolymarketPolyBoltFeed {
                 socket_sink,
                 socket_control,
                 credential,
+                chainlink_api_key: OnceLock::new(),
                 auth: AuthTracker::new(),
                 auth_rejected: AtomicBool::new(false),
                 halted: AtomicBool::new(false),
@@ -484,6 +526,17 @@ impl PolymarketPolyBoltFeed {
             _task_owner: Some(Arc::clone(&task_owner)),
             task_slots: Arc::downgrade(&task_owner),
         }
+    }
+
+    /// Sets the Chainlink API key sent with the CLOB credentials in every auth frame.
+    ///
+    /// Call once, right after construction and before `connect`; later calls are ignored.
+    #[must_use]
+    pub(crate) fn with_chainlink_api_key(self, chainlink_api_key: Option<SecretString>) -> Self {
+        if let Some(chainlink_api_key) = chainlink_api_key {
+            let _ = self.inner.chainlink_api_key.set(chainlink_api_key);
+        }
+        self
     }
 
     fn worker(&self) -> Self {
@@ -531,6 +584,41 @@ impl PolymarketPolyBoltFeed {
                  connection; cannot add {}",
                 parsed.key,
             );
+        }
+
+        // One wire subscription per `(channel, symbol)`: a second provider pin on the same
+        // key would silently share the first pin's prices.
+        {
+            let existing = self.inner.subscriptions.get(&parsed.key);
+            if let Some(existing) = existing
+                && existing.wire != parsed.wire
+            {
+                anyhow::bail!(
+                    "PolyBolt subscription {} is already tracked with provider={:?}; \
+                     cannot add provider={:?} for the same channel and symbol",
+                    parsed.key,
+                    existing.wire.filter.provider.map(PolyBoltProvider::as_str),
+                    parsed.wire.filter.provider.map(PolyBoltProvider::as_str),
+                );
+            }
+        }
+
+        match parsed.wire.filter.provider {
+            None => log::warn!(
+                "PolyBolt subscription {} names no provider; the venue requires one and will \
+                 answer provider_required. Set metadata['provider'] to chainlink or pyth",
+                parsed.key,
+            ),
+            Some(PolyBoltProvider::Chainlink) if self.inner.chainlink_api_key.get().is_none() => {
+                log::warn!(
+                    "PolyBolt subscription {} is served by Chainlink but no Chainlink API key \
+                     is configured; the venue will answer chainlink_key_required. Set \
+                     chainlink_api_key on PolymarketDataClientConfig or \
+                     POLYMARKET_CHAINLINK_API_KEY",
+                    parsed.key,
+                );
+            }
+            Some(_) => {}
         }
 
         let mut entry = self
@@ -1459,6 +1547,7 @@ impl PolymarketPolyBoltFeed {
                 secret: credential.api_secret(),
                 passphrase: SecretString::from(credential.passphrase()),
             },
+            chainlink_api_key: self.inner.chainlink_api_key.get().cloned(),
         };
 
         let payload = serde_json::to_string(&request)?;
@@ -1652,6 +1741,21 @@ impl PolymarketPolyBoltFeed {
                 "auth_unavailable" => {
                     log::warn!("PolyBolt authentication unavailable, retrying later rid={rid:?}");
                     self.inner.auth.fail(code);
+                }
+                "provider_required" => {
+                    log::error!(
+                        "PolyBolt rejected a subscription that names no provider \
+                         channel={channel:?} rid={rid:?}; set metadata['provider'] on the \
+                         subscription"
+                    );
+                }
+                "chainlink_key_required" => {
+                    log::error!(
+                        "PolyBolt rejected a Chainlink-served subscription channel={channel:?} \
+                         rid={rid:?}: this connection authenticated without a Chainlink API \
+                         key; set chainlink_api_key on PolymarketDataClientConfig or \
+                         POLYMARKET_CHAINLINK_API_KEY, then recreate the data client"
+                    );
                 }
                 _ => {
                     log::error!("PolyBolt error code={code} channel={channel:?} rid={rid:?}");
@@ -2098,6 +2202,18 @@ impl ParsedSubscription {
                 "{type_name} subscriptions require metadata['symbol']"
             ))?;
         let symbol_lower = normalize_symbol(type_name, symbol_value)?;
+        let requested_provider = match metadata.get("provider") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let name = value
+                    .as_str()
+                    .map_or_else(String::new, |name| name.trim().to_ascii_lowercase());
+                Some(PolyBoltProvider::parse(&name).context(format!(
+                    "{type_name} metadata['provider'] must be one of chainlink, pyth or \
+                     binance, received {value}"
+                ))?)
+            }
+        };
         let (channel, window_seconds) = match type_name {
             POLYMARKET_CRYPTO_PRICE_TYPE_NAME => (PolyBoltChannel::CryptoPrice, None),
             POLYMARKET_EQUITY_PRICE_TYPE_NAME => (PolyBoltChannel::EquityPrice, None),
@@ -2125,6 +2241,25 @@ impl ParsedSubscription {
             other => anyhow::bail!("Unsupported PolyBolt custom data type: {other}"),
         };
 
+        // Without a pin, keep the vendor the venue served before it required one: Chainlink
+        // on both crypto channels. Equity defaults differ per symbol, so equity names no
+        // provider unless the caller does.
+        let provider = match (channel, requested_provider) {
+            (PolyBoltChannel::CryptoTwap, Some(provider))
+                if provider != PolyBoltProvider::Chainlink =>
+            {
+                anyhow::bail!(
+                    "{type_name} metadata['provider'] must be chainlink, received {}; PolyBolt \
+                     serves TWAP from Chainlink only",
+                    provider.as_str(),
+                );
+            }
+            (PolyBoltChannel::CryptoTwap | PolyBoltChannel::CryptoPrice, None) => {
+                Some(PolyBoltProvider::Chainlink)
+            }
+            (_, provider) => provider,
+        };
+
         Ok(Self {
             key: tracked_key(channel, &symbol_lower),
             wire: PolyBoltSubscription {
@@ -2132,6 +2267,7 @@ impl ParsedSubscription {
                 filter: PolyBoltFilter {
                     symbol: symbol_lower,
                     window_seconds,
+                    provider,
                 },
             },
         })
@@ -2441,8 +2577,8 @@ mod tests {
             json!({
                 "op": "subscribe",
                 "subscriptions": [
-                    {"channel": "price.crypto", "filter": {"symbol": "btcusd"}},
-                    {"channel": "price.crypto.twap", "filter": {"symbol": "btcusd", "window_seconds": 60}},
+                    {"channel": "price.crypto", "filter": {"symbol": "btcusd", "provider": "chainlink"}},
+                    {"channel": "price.crypto.twap", "filter": {"symbol": "btcusd", "window_seconds": 60, "provider": "chainlink"}},
                     {"channel": "price.equity", "filter": {"symbol": "aapl"}},
                 ],
             }),
@@ -2460,6 +2596,7 @@ mod tests {
                 secret: credential.api_secret(),
                 passphrase: SecretString::from(credential.passphrase()),
             },
+            chainlink_api_key: None,
         };
 
         assert_eq!(
@@ -2471,6 +2608,34 @@ mod tests {
                     "secret": FIXTURE_API_SECRET_B64,
                     "passphrase": "fixture-passphrase",
                 },
+            }),
+        );
+    }
+
+    #[rstest]
+    fn test_auth_request_carries_chainlink_api_key_beside_auth() {
+        let credential = fixture_credential();
+
+        let request = PolyBoltAuthRequest {
+            op: "auth",
+            auth: PolymarketWsAuth {
+                api_key: SecretString::from(credential.api_key_str()),
+                secret: credential.api_secret(),
+                passphrase: SecretString::from(credential.passphrase()),
+            },
+            chainlink_api_key: Some(SecretString::from("fixture-chainlink-key")),
+        };
+
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({
+                "op": "auth",
+                "auth": {
+                    "apiKey": "fixture-key",
+                    "secret": FIXTURE_API_SECRET_B64,
+                    "passphrase": "fixture-passphrase",
+                },
+                "chainlink_api_key": "fixture-chainlink-key",
             }),
         );
     }
@@ -2639,8 +2804,80 @@ mod tests {
         let wire = feed.snapshot_wire_subscriptions();
         assert_eq!(
             serde_json::to_value(&wire["price.crypto.twap:btcusd"]).unwrap(),
-            json!({"channel": "price.crypto.twap", "filter": {"symbol": "btcusd", "window_seconds": 60}}),
+            json!({"channel": "price.crypto.twap", "filter": {"symbol": "btcusd", "window_seconds": 60, "provider": "chainlink"}}),
         );
+    }
+
+    #[rstest]
+    #[case::pyth("pyth", json!({"symbol": "aapl", "provider": "pyth"}))]
+    #[case::mixed_case(" Chainlink ", json!({"symbol": "aapl", "provider": "chainlink"}))]
+    fn test_subscription_sends_requested_provider(#[case] provider: &str, #[case] filter: Value) {
+        let metadata = Params::new(
+            [
+                ("symbol".to_string(), json!("AAPL")),
+                ("provider".to_string(), json!(provider)),
+            ]
+            .into(),
+        );
+        let data_type = DataType::new(POLYMARKET_EQUITY_PRICE_TYPE_NAME, Some(metadata), None);
+
+        let parsed = ParsedSubscription::from_data_type(&data_type).expect("parse provider pin");
+
+        assert_eq!(
+            serde_json::to_value(&parsed.wire).unwrap(),
+            json!({"channel": "price.equity", "filter": filter}),
+        );
+    }
+
+    #[rstest]
+    #[case::unknown_vendor(POLYMARKET_EQUITY_PRICE_TYPE_NAME, json!("massive"), "must be one of")]
+    #[case::not_a_string(POLYMARKET_EQUITY_PRICE_TYPE_NAME, json!(7), "must be one of")]
+    #[case::twap_is_chainlink_only(POLYMARKET_CRYPTO_TWAP_TYPE_NAME, json!("pyth"), "Chainlink only")]
+    fn test_subscription_rejects_unsupported_provider(
+        #[case] type_name: &str,
+        #[case] provider: Value,
+        #[case] expected: &str,
+    ) {
+        let metadata = Params::new(
+            [
+                ("symbol".to_string(), json!("btcusd")),
+                ("window_seconds".to_string(), json!(60)),
+                ("provider".to_string(), provider),
+            ]
+            .into(),
+        );
+        let data_type = DataType::new(type_name, Some(metadata), None);
+
+        let error = ParsedSubscription::from_data_type(&data_type)
+            .expect_err("unsupported provider must fail");
+
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    #[rstest]
+    fn test_track_subscribe_rejects_second_provider_for_same_symbol() {
+        let (feed, _rx) = make_feed();
+        let pinned = |provider: &str| {
+            let metadata = Params::new(
+                [
+                    ("symbol".to_string(), json!("btcusd")),
+                    ("provider".to_string(), json!(provider)),
+                ]
+                .into(),
+            );
+            DataType::new(POLYMARKET_CRYPTO_PRICE_TYPE_NAME, Some(metadata), None)
+        };
+
+        assert!(
+            feed.track_subscribe(pinned("pyth"))
+                .expect("track pyth pin")
+        );
+        let error = feed
+            .track_subscribe(pinned("binance"))
+            .expect_err("a second provider on the same symbol must fail");
+
+        assert!(error.to_string().contains("already tracked"), "{error}");
+        assert_eq!(feed.tracked_subscription_count(), 1);
     }
 
     #[rstest]

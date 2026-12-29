@@ -62,6 +62,7 @@ use nautilus_common::{
 };
 use nautilus_core::{
     AtomicMap,
+    string::secret::SecretString,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
@@ -147,6 +148,7 @@ pub struct PolymarketDataClient {
     polybolt_feed: PolymarketPolyBoltFeed,
     polybolt_socket_control: Option<SocketControl>,
     polybolt_credential: Option<Credential>,
+    polybolt_chainlink_api_key: Option<SecretString>,
     proxy_url: Option<ProxyUrl>,
     reset_pending: bool,
     // A reset discards live ticks, so the next bootstrap must not replay the original provider load
@@ -195,6 +197,7 @@ impl PolymarketDataClient {
     ) -> anyhow::Result<Self> {
         config.validate()?;
         let polybolt_credential = config.polybolt_credential()?;
+        let polybolt_chainlink_api_key = config.polybolt_chainlink_api_key();
 
         let clock = get_atomic_clock_realtime();
         let data_sender = get_data_event_sender();
@@ -278,9 +281,11 @@ impl PolymarketDataClient {
                 polybolt_socket_control.clone(),
                 polybolt_credential.clone(),
                 ws_timeout_secs,
-            ),
+            )
+            .with_chainlink_api_key(polybolt_chainlink_api_key.clone()),
             polybolt_socket_control,
             polybolt_credential,
+            polybolt_chainlink_api_key,
             proxy_url,
             reset_pending: false,
             reload_instruments: false,

@@ -344,6 +344,10 @@ fn extract_data_config_from_pyobject(
         .map(|value| value.extract::<String>())
         .transpose()?
         .map(SecretString::from);
+    let chainlink_api_key = getattr_optional(obj, "chainlink_api_key")?
+        .map(|value| value.extract::<String>())
+        .transpose()?
+        .map(SecretString::from);
     let base_url_gamma = getattr_optional(obj, "base_url_gamma")?
         .map(|value| value.extract::<String>())
         .transpose()?;
@@ -459,6 +463,7 @@ fn extract_data_config_from_pyobject(
         api_key,
         api_secret,
         passphrase,
+        chainlink_api_key,
         proxy_url,
         http_timeout_secs,
         gamma_http_max_retries,

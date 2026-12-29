@@ -604,6 +604,10 @@ async fn test_subscribe_reference_price_authenticates_sends_exact_channel_and_em
     if let Some(window) = window_seconds {
         filter["window_seconds"] = json!(window);
     }
+    // Both crypto channels pin Chainlink when the subscription names no provider.
+    if type_name != "PolymarketEquityPrice" {
+        filter["provider"] = json!("chainlink");
+    }
 
     assert_eq!(custom.data_type, data_type);
     assert!((started..=finished).contains(&custom.data.ts_init()));

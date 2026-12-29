@@ -578,7 +578,8 @@ impl PolymarketDataClient {
                         self.polybolt_socket_control.clone(),
                         self.polybolt_credential.clone(),
                         self.config.ws_timeout_secs,
-                    );
+                    )
+                    .with_chainlink_api_key(self.polybolt_chainlink_api_key.clone());
                 self.reset_pending = false;
             }
 
